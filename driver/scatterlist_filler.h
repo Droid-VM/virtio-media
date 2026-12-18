@@ -13,6 +13,10 @@
 
 #include "session.h"
 
+struct vmedia_dbuf;
+struct vmedia_dmabuf;
+struct vmedia_bounce;
+
 /**
  * struct scatterlist_filler - helper to fill a scatterlist from data.
  *
@@ -86,15 +90,48 @@ int scatterlist_filler_add_buffer_userptr(struct scatterlist_filler *filler,
 					  struct v4l2_buffer *b);
 
 /**
+ * scatterlist_filler_add_buffer_dbuf - Add a driver-owned buffer's SG lists to the list.
+ *
+ * The counterpart of scatterlist_filler_add_buffer_userptr() for buffers the
+ * driver allocated itself (VPU_DESIGN.md 5.3 item 4): the guest-physical SG
+ * list was computed at allocation time, so no page pinning or sg_table walk
+ * happens here, and the shadow buffer is not used.
+ *
+ * @dbufs: the buffer's per-plane backing; planes without one are skipped.
+ */
+int scatterlist_filler_add_buffer_dbuf(struct scatterlist_filler *filler,
+				       struct v4l2_buffer *b,
+				       struct vmedia_dbuf *const *dbufs);
+
+/**
+ * scatterlist_filler_add_buffer_dmabuf - Add an imported DMABUF buffer's SG
+ * lists to the list.
+ *
+ * The counterpart of scatterlist_filler_add_buffer_dbuf() for the
+ * V4L2_MEMORY_DMABUF flavour (VPU_DESIGN.md 7.7): the guest-physical SG list
+ * was built from the dma-buf's sg_table at import time, so no page walk
+ * happens here and the shadow buffer is not used.
+ *
+ * @imports: the buffer's per-plane imports; planes without one are skipped.
+ */
+int scatterlist_filler_add_buffer_dmabuf(struct scatterlist_filler *filler,
+					 struct v4l2_buffer *b,
+					 struct vmedia_dmabuf *const *imports);
+
+/**
  * scatterlist_filler_add_ext_ctrls - Add a v4l2_ext_controls and its controls to the list.
  *
  * The controls will be either directly mapped, or copied into the shadow buffer to be mapped there.
  *
- * For controls with pointer data, the data is always directly mapped, not copied.
+ * When @add_payloads is true, the payload of every control with a size is
+ * added too, as the single SG entry of its bounce buffer in @bounces (indexed
+ * per control, defect D34): the payload pointer itself is an arbitrary guest
+ * user-space page, which a pool-mode host has no access window for.
  */
 int scatterlist_filler_add_ext_ctrls(struct scatterlist_filler *filler,
 				     struct v4l2_ext_controls *ctrls,
-				     bool add_userptrs);
+				     bool add_payloads,
+				     struct vmedia_bounce *const *bounces);
 
 /**
  * scatterlist_filler_retrieve_data - Retrieve data written by the device on the shadow buffer, if needed.

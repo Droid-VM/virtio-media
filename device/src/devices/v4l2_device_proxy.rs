@@ -61,7 +61,6 @@ use v4l2r::ioctl::DqBufIoctlError;
 use v4l2r::ioctl::DqEventError;
 use v4l2r::ioctl::EventType as V4l2EventType;
 use v4l2r::ioctl::ExpbufFlags;
-use v4l2r::ioctl::ExtControlError;
 use v4l2r::ioctl::IntoErrno;
 use v4l2r::ioctl::QueryCapError;
 use v4l2r::ioctl::QueryCtrlFlags;
@@ -83,6 +82,7 @@ use v4l2r::QueueType;
 
 use crate::ioctl::virtio_media_dispatch_ioctl;
 use crate::ioctl::IoctlResult;
+use crate::ioctl::PayloadValidity;
 use crate::ioctl::VirtioMediaIoctlHandler;
 use crate::mmap::MmapMappingManager;
 use crate::protocol::DequeueBufferEvent;
@@ -91,7 +91,9 @@ use crate::protocol::SgEntry;
 use crate::protocol::V4l2Event;
 use crate::protocol::V4l2Ioctl;
 use crate::protocol::VIRTIO_MEDIA_MMAP_FLAG_RW;
+use crate::guest_mapping_errno;
 use crate::GuestMemoryRange;
+use crate::HostBuffer;
 use crate::ReadFromDescriptorChain;
 use crate::VirtioMediaDevice;
 use crate::VirtioMediaDeviceSession;
@@ -118,7 +120,7 @@ fn guest_v4l2_buffer_to_host<M: VirtioMediaGuestMemoryMapper>(
         for (mut host_plane, mem_regions) in
             host_planes.filter(|p| *p.length > 0).zip(guest_regions)
         {
-            let mut mapping = m.new_mapping(mem_regions)?;
+            let mut mapping = m.new_mapping_for(mem_regions, writable)?;
 
             host_plane.set_userptr(if writable {
                 mapping.as_mut_ptr()
@@ -177,21 +179,26 @@ fn perform_ext_ctrls_ioctl<M: VirtioMediaGuestMemoryMapper>(
         &mut Vec<v4l2_ext_control>,
         Vec<Vec<SgEntry>>,
     ),
-) -> Result<(), ExtControlError> {
+) -> IoctlResult<()> {
     let (ctrls, ctrl_array, mem_regions) = ctrls;
     // TODO only backup the addresses of controls which size of > 0 for efficiency? Also keep track
     // of the control index so we don't make a mistake if the host changes the control size.
     let ctrl_array_backup = ctrl_array.clone();
 
-    // Read the payloads for all the controls with one.
+    // Read the payloads for all the controls with one. The addresses are the guest's, so a list
+    // that cannot be mapped is the guest's mistake and goes back to it as an errno (EFAULT for
+    // memory the host may not touch, EINVAL for a malformed list) -- this used to `unwrap()`,
+    // which on a VMM built with `panic = 'abort'` means the guest can end the VM.
     let mut payloads = ctrl_array
         .iter()
         .filter(|ctrl| ctrl.size > 0)
         .zip(mem_regions)
         .map(|(_, sgs)| mem.new_mapping(sgs))
-        // TODO remove unwrap
         .collect::<anyhow::Result<Vec<_>>>()
-        .unwrap();
+        .map_err(|e| {
+            log::error!("failed to map an ext_ctrls payload: {:#}", e);
+            guest_mapping_errno(&e)
+        })?;
 
     // Patch the pointers to the payloads.
     for (ctrl, payload) in ctrl_array
@@ -217,11 +224,10 @@ fn perform_ext_ctrls_ioctl<M: VirtioMediaGuestMemoryMapper>(
         ctrl.__bindgen_anon_1.ptr = unsafe { ctrl_backup.__bindgen_anon_1.ptr };
     }
 
-    if let Err(e) = &res {
+    res.map_err(|e| {
         ctrls.error_idx = e.error_idx;
-    }
-
-    res
+        e.into_errno()
+    })
 }
 
 /// Information about a given USERPTR memory plane.
@@ -722,14 +728,30 @@ where
         session: &mut Self::Session,
         guest_buffer: V4l2Buffer,
         guest_regions: Vec<Vec<SgEntry>>,
+        payload: PayloadValidity,
     ) -> IoctlResult<V4l2Buffer> {
+        // The payload fields were zeroed to make the buffer representable, so forwarding it to
+        // the host device would queue something the guest did not ask for. The host driver would
+        // have answered `EINVAL` for an unprepared buffer anyway.
+        //
+        // How many planes the proxied queue's format has is the host driver's to say, so every
+        // slot the guest sent is judged here; what is taken from V4L2's rule is that an `MMAP`
+        // capture buffer has no guest payload at all, which is the case ffmpeg sends dirty
+        // (D21). Whatever passes, the host driver validates again.
+        if !payload.is_accepted_by(
+            guest_buffer.queue().direction(),
+            guest_buffer.memory(),
+            v4l2r::bindings::VIDEO_MAX_PLANES as usize,
+        ) {
+            return Err(libc::EINVAL);
+        }
         // Proactively dequeue output buffers we are done with. Errors can be ignored in
         // this context.
         let _ = self.dequeue_output_buffers(session);
 
         let (host_buffer, guest_resources) =
             guest_v4l2_buffer_to_host(&guest_buffer, guest_regions, &self.mem)
-                .map_err(|_| libc::EINVAL)?;
+                .map_err(|e| guest_mapping_errno(&e))?;
         session.register_userptr_addresses(&host_buffer, &guest_buffer, guest_resources);
         let queue = host_buffer.queue();
         let out_buffer = v4l2r::ioctl::qbuf(&session.device, host_buffer)
@@ -956,7 +978,6 @@ where
             which,
             (ctrls, ctrl_array, user_regions),
         )
-        .map_err(|e| e.into_errno())
     }
 
     fn s_ext_ctrls(
@@ -974,7 +995,6 @@ where
             which,
             (ctrls, ctrl_array, user_regions),
         )
-        .map_err(|e| e.into_errno())
     }
 
     fn try_ext_ctrls(
@@ -992,7 +1012,6 @@ where
             which,
             (ctrls, ctrl_array, user_regions),
         )
-        .map_err(|e| e.into_errno())
     }
 
     fn enum_framesizes(
@@ -1115,10 +1134,20 @@ where
         session: &mut Self::Session,
         guest_buffer: V4l2Buffer,
         guest_regions: Vec<Vec<SgEntry>>,
+        payload: PayloadValidity,
     ) -> IoctlResult<V4l2Buffer> {
+        // `PREPARE_BUF` is where the payload description is checked, never ignored; the plane
+        // count is the host driver's, as in `qbuf`.
+        if !payload.is_accepted_by(
+            guest_buffer.queue().direction(),
+            guest_buffer.memory(),
+            v4l2r::bindings::VIDEO_MAX_PLANES as usize,
+        ) {
+            return Err(libc::EINVAL);
+        }
         let (host_buffer, guest_resources) =
             guest_v4l2_buffer_to_host(&guest_buffer, guest_regions, &self.mem)
-                .map_err(|_| libc::EINVAL)?;
+                .map_err(|e| guest_mapping_errno(&e))?;
         session.register_userptr_addresses(&host_buffer, &guest_buffer, guest_resources);
         v4l2r::ioctl::prepare_buf(&session.device, host_buffer)
             .map_err(|e| e.into_errno())
@@ -1256,9 +1285,19 @@ where
         )
         .map_err(|e| e.into_errno())?;
 
+        // The host mapper wants a `HostBuffer`, i.e. a descriptor plus a host mapping of it.
+        // The mapping is transient: it lives for this call only, the VMM keeps its own dup of
+        // the descriptor for the guest mapping, and the buffer's memory belongs to the host
+        // V4L2 device, not to any allocator (so nothing is `release`d).
+        let size = self.mmap_manager.buffer_size(offset).ok_or(libc::EINVAL)?;
+        let host_buffer = HostBuffer::map_fd(exported_fd, 0, size as u64, rw).map_err(|e| {
+            error!("failed to map exported buffer at offset {:#x}: errno {}", offset, e);
+            e
+        })?;
+
         let (mapping_addr, mapping_size) = self
             .mmap_manager
-            .create_mapping(offset, exported_fd.as_fd(), rw)
+            .create_mapping(offset, &host_buffer, rw)
             // TODO: better error mapping?
             .map_err(|_| libc::EINVAL)?;
 

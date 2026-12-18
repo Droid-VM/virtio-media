@@ -52,6 +52,7 @@ use v4l2r::ioctl::TunerTransmissionFlags;
 use v4l2r::ioctl::TunerType;
 use v4l2r::ioctl::UncheckedV4l2Buffer;
 use v4l2r::ioctl::V4l2Buffer;
+use v4l2r::ioctl::V4l2BufferFromError;
 use v4l2r::ioctl::V4l2PlanesWithBacking;
 use v4l2r::memory::MemoryType;
 use v4l2r::QueueDirection;
@@ -64,7 +65,21 @@ use crate::protocol::RespHeader;
 use crate::protocol::SgEntry;
 use crate::protocol::V4l2Ioctl;
 
+/// Most entries a single SG list may carry.
+///
+/// The guest chooses the entry count, and every entry it sends is another `read_obj` and, later,
+/// another host mapping. 16384 entries of 4 KiB pages is 64 MiB: a 4K 10-bit (P010) frame is
+/// 26.7 MB, 6528 pages when none of them are adjacent (the macOS guest's wired buffers), more than
+/// the 4096 a 4K NV12 frame needed; the Linux guest driver's own shadow buffer (64 KiB at 16 bytes
+/// per entry, see `VPU_DESIGN.md` §5.2) still sends at most 4096, so nothing that is expected to
+/// work is refused.
+pub const MAX_SG_ENTRIES: usize = 16384;
+
 /// Reads a SG list of guest physical addresses passed from the driver and returns it.
+///
+/// The list is bounded by `MAX_SG_ENTRIES`, and an entry of length 0 is refused: it would never
+/// advance `bytes_taken`, so a guest could keep this loop reading entries for as long as the
+/// descriptor chain holds out (`VPU_DESIGN.md` §4.3).
 fn get_userptr_regions<R: ReadFromDescriptorChain>(
     r: &mut R,
     size: usize,
@@ -73,7 +88,17 @@ fn get_userptr_regions<R: ReadFromDescriptorChain>(
     let mut res = Vec::new();
 
     while bytes_taken < size {
+        if res.len() >= MAX_SG_ENTRIES {
+            anyhow::bail!(
+                "SG list exceeds the {} entry limit before covering {} bytes",
+                MAX_SG_ENTRIES,
+                size
+            );
+        }
         let sg_entry = r.read_obj::<SgEntry>()?;
+        if sg_entry.len == 0 {
+            anyhow::bail!("SG entry of length 0 at guest address {:#x}", sg_entry.start);
+        }
         bytes_taken += sg_entry.len as usize;
         res.push(sg_entry);
     }
@@ -100,9 +125,98 @@ where
     }
 }
 
+/// Which slots of the plane array a guest sent describe a payload -- `bytesused` and
+/// `data_offset` -- that the buffer can actually hold.
+///
+/// They are the two fields of a queued buffer a guest can make nonsensical without making the
+/// buffer itself unusable, and the reader cannot decide what that means: it does not know how
+/// many planes the queue's format has, and V4L2 does not treat the pair the same way everywhere.
+/// So the reader zeroes the slots it could not represent, records them here, and the device
+/// applies its own queue's rule.
+///
+/// The rule is vb2's `__verify_length`
+/// (`GKI_6.18-2026-06_r11/drivers/media/common/videobuf2/videobuf2-v4l2.c:95-129`), and it has
+/// three parts:
+///
+/// * it looks at `vb->num_planes` entries only, never at `b->length` -- `length` is the size of
+///   the caller's plane *array*, and the slots past the format's plane count are scratch space a
+///   caller may legally leave dirty. ffmpeg does exactly that: it sends
+///   `length = VIDEO_MAX_PLANES` with an uninitialised `v4l2_plane[8]` on the stack and fills
+///   only `planes[0]` from `QUERYBUF`, so judging all eight slots refused every `QBUF` it made
+///   and `ffmpeg -f v4l2 -i /dev/videoN` could not capture a single frame (defect D21,
+///   `logs/vpu_wp/B5-acceptance.md` §4.3 and §6);
+/// * on a **capture** queue it returns 0 before looking at anything (`:101-102`): the payload is
+///   the device's to report, not the caller's to declare;
+/// * on an **output** queue every one of those planes must satisfy `bytesused <= length` and
+///   `data_offset < bytesused`, which for these devices is the bitstream length.
+///
+/// [`Self::is_accepted_by`] is that rule. The devices here take the capture half only for `MMAP`
+/// buffers, which is D21's case; on a `USERPTR` capture buffer the guest's own description is
+/// the only thing the device has to check, and nothing needs it relaxed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadValidity(u8);
+
+// One bit per plane slot, so the mask must have as many bits as a `v4l2_buffer` has slots.
+const _: () = assert!(v4l2r::bindings::VIDEO_MAX_PLANES == u8::BITS);
+
+impl PayloadValidity {
+    /// Every slot describes a payload the buffer can hold -- nothing was sanitised.
+    pub const ALL: Self = Self(u8::MAX);
+
+    /// The same, with the payload of `plane` marked as zeroed by the reader.
+    pub const fn without(self, plane: usize) -> Self {
+        if plane >= u8::BITS as usize {
+            self
+        } else {
+            Self(self.0 & !(1u8 << plane))
+        }
+    }
+
+    /// Whether the guest's payload description for `plane` was taken as sent.
+    pub const fn plane_is_valid(self, plane: usize) -> bool {
+        plane < u8::BITS as usize && (self.0 & (1u8 << plane)) != 0
+    }
+
+    /// Whether the first `num_planes` slots -- the ones a format with `num_planes` planes
+    /// actually uses -- were all taken as sent. A count larger than a plane array is never
+    /// valid.
+    pub fn planes_are_valid(self, num_planes: usize) -> bool {
+        (0..num_planes).all(|plane| self.plane_is_valid(plane))
+    }
+
+    /// Whether a queue of `num_planes` planes, in `direction` and `memory` mode, may take this
+    /// payload description: vb2's `__verify_length` rule, as the type doc describes it.
+    pub fn is_accepted_by(
+        self,
+        direction: QueueDirection,
+        memory: MemoryType,
+        num_planes: usize,
+    ) -> bool {
+        match (direction, memory) {
+            // The device fills the buffer and reports what it wrote, so V4L2 ignores whatever
+            // the guest declared here -- including the dirty stack ffmpeg sends (D21).
+            (QueueDirection::Capture, MemoryType::Mmap) => true,
+            _ => self.planes_are_valid(num_planes),
+        }
+    }
+}
+
+/// A `v4l2_buffer` as the guest sent it, together with the SG lists of its `USERPTR` planes.
+///
+/// `payload` says which of the plane slots' `bytesused` / `data_offset` the reader could take as
+/// sent; the rest have been zeroed here so that the buffer -- index, memory type, plane backing,
+/// SG lists -- is still there to be used. `QBUF` **ignores** both fields once `PREPARE_BUF` has
+/// taken the buffer, and a capture queue ignores them always, so only the device knows whether
+/// an inconsistent pair is an error: see [`PayloadValidity`].
+pub struct GuestV4l2Buffer {
+    pub buffer: V4l2Buffer,
+    pub guest_regions: Vec<Vec<SgEntry>>,
+    pub payload: PayloadValidity,
+}
+
 /// Implementation to easily read a `v4l2_buffer` of `USERPTR` memory type and its associated
 /// guest-side buffers from a descriptor chain.
-impl FromDescriptorChain for (V4l2Buffer, Vec<Vec<SgEntry>>) {
+impl FromDescriptorChain for GuestV4l2Buffer {
     fn read_from_chain<R: ReadFromDescriptorChain>(reader: &mut R) -> IoResult<Self>
     where
         Self: Sized,
@@ -113,8 +227,14 @@ impl FromDescriptorChain for (V4l2Buffer, Vec<Vec<SgEntry>>) {
             None => return Err(std::io::ErrorKind::InvalidData.into()),
         };
 
-        let v4l2_planes = if queue.is_multiplanar() && v4l2_buffer.length > 0 {
-            if v4l2_buffer.length > v4l2r::bindings::VIDEO_MAX_PLANES {
+        let v4l2_planes = if queue.is_multiplanar() {
+            // `length` is the size of the caller's plane array, and vb2 takes
+            // `num_planes <= length <= VB2_MAX_PLANES` (`__verify_planes_array`,
+            // `videobuf2-v4l2.c:76`). A format has at least one plane, so an array of none is
+            // not a buffer any queue could use -- and `V4l2Buffer::get_first_plane` would
+            // `unwrap` an empty iterator on it, which aborts this VMM. Refused here, where the
+            // buffer is built, rather than left for each device to trip over.
+            if v4l2_buffer.length == 0 || v4l2_buffer.length > v4l2r::bindings::VIDEO_MAX_PLANES {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
 
@@ -133,8 +253,60 @@ impl FromDescriptorChain for (V4l2Buffer, Vec<Vec<SgEntry>>) {
             None
         };
 
-        let v4l2_buffer = V4l2Buffer::try_from(UncheckedV4l2Buffer(v4l2_buffer, v4l2_planes))
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        // A `v4l2_buffer` whose `bytesused` overflows its `length`, or whose `data_offset` is not
+        // inside its payload, is refused by `V4l2Buffer`'s invariants -- but it is a legal thing
+        // for a guest to send: V4L2 ignores both fields on a buffer `PREPARE_BUF` has taken and
+        // on every capture queue, and the slots past the format's plane count are scratch space
+        // a caller may leave dirty. Zero the offending slot, remember which one it was, and let
+        // the device apply its own queue's rule (`PayloadValidity`).
+        //
+        // One slot at a time, not the whole array: judging all eight of them at once is what
+        // refused every `QBUF` ffmpeg made, which sends `length = VIDEO_MAX_PLANES` with planes
+        // 1..7 uninitialised (defect D21, `logs/vpu_wp/B5-acceptance.md` §4.3). Zeroing the
+        // whole array would also have destroyed plane 0's `bytesused` -- the bitstream length an
+        // output queue must still validate -- on a buffer whose only fault was in the scratch.
+        //
+        // The third way this conversion used to fail was `InvalidNumberOfPlanes` for a `length`
+        // of exactly `VIDEO_MAX_PLANES`, which is the plane array size ffmpeg puts on every
+        // multiplanar buffer ioctl (`libavdevice/v4l2.c`) and which V4L2 allows -- the kernel's
+        // `__verify_planes_array` takes `num_planes <= length <= VB2_MAX_PLANES`. It is fixed in
+        // the v4l2r fork (Droid-VM/v4l2r wip/vpu, `lib/src/ioctl.rs`), not forgiven here: unlike
+        // the two above it is not a field a device could reinterpret, and letting it through
+        // with the plane array clamped would have hidden a real out-of-range `length` too. It is
+        // why `ffmpeg -f v4l2 -i /dev/video0` could not queue a single buffer (D17).
+        let mut unchecked_buffer = v4l2_buffer;
+        let mut unchecked_planes = v4l2_planes;
+        let mut payload = PayloadValidity::ALL;
+        let v4l2_buffer = loop {
+            let attempt =
+                V4l2Buffer::try_from(UncheckedV4l2Buffer(unchecked_buffer, unchecked_planes));
+            match attempt {
+                Ok(buffer) => break buffer,
+                Err(V4l2BufferFromError::PlaneSizeOverflow(plane, ..))
+                | Err(V4l2BufferFromError::InvalidDataOffset(plane, ..)) => {
+                    // Zeroing a slot makes it representable, so the same slot cannot come back:
+                    // if it does, the conversion is failing for a reason this loop cannot fix
+                    // and the buffer is not addressable at all.
+                    if !payload.plane_is_valid(plane) {
+                        return Err(std::io::ErrorKind::InvalidData.into());
+                    }
+                    payload = payload.without(plane);
+                    match unchecked_planes.as_mut() {
+                        Some(planes) => match planes.get_mut(plane) {
+                            Some(slot) => {
+                                slot.bytesused = 0;
+                                slot.data_offset = 0;
+                            }
+                            None => return Err(std::io::ErrorKind::InvalidData.into()),
+                        },
+                        // Single-planar: the payload is on the buffer itself, and the only
+                        // plane v4l2r can name is 0.
+                        None => unchecked_buffer.bytesused = 0,
+                    }
+                }
+                Err(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+            }
+        };
 
         // Read the `MemRegion`s of all planes if the buffer is `USERPTR`.
         let guest_regions = if let V4l2PlanesWithBacking::UserPtr(planes) =
@@ -151,7 +323,11 @@ impl FromDescriptorChain for (V4l2Buffer, Vec<Vec<SgEntry>>) {
             vec![]
         };
 
-        Ok((v4l2_buffer, guest_regions))
+        Ok(GuestV4l2Buffer {
+            buffer: v4l2_buffer,
+            guest_regions,
+            payload,
+        })
     }
 }
 
@@ -300,12 +476,18 @@ pub trait VirtioMediaIoctlHandler {
         unhandled_ioctl!()
     }
 
-    // TODO qbuf needs a better structure to represent a buffer and its potential guest buffers.
+    /// `payload` names the plane slots whose `bytesused` / `data_offset` the guest described in a
+    /// way the buffer can hold; the rest were zeroed by the dispatcher. Only the device knows
+    /// which slots its queue's format uses and which are the caller's scratch, so it is the
+    /// device that judges them -- [`PayloadValidity::is_accepted_by`] is the rule vb2 applies.
+    /// V4L2 ignores both fields on a buffer `PREPARE_BUF` has already taken, so a device that
+    /// implements `prepare_buf` may accept any description on a prepared buffer.
     fn qbuf(
         &mut self,
         session: &mut Self::Session,
         buffer: V4l2Buffer,
         guest_regions: Vec<Vec<SgEntry>>,
+        payload: PayloadValidity,
     ) -> IoctlResult<V4l2Buffer> {
         unhandled_ioctl!()
     }
@@ -603,13 +785,20 @@ pub trait VirtioMediaIoctlHandler {
         unhandled_ioctl!()
     }
 
-    // TODO like qbuf, this needs a better structure to represent a buffer and its potential guest
-    // buffers.
+    /// `payload` is as in [`Self::qbuf`], except that `PREPARE_BUF` is the ioctl that
+    /// *validates* the payload, so an implementation must refuse a description its queue cannot
+    /// take -- there is no earlier call to have accepted one.
+    ///
+    /// The default is `ENOTTY` whatever the guest sent, which is what makes "this device has no
+    /// `PREPARE_BUF`" a single answer: the dispatcher used to validate the payload first, so a
+    /// device without the ioctl answered `EINVAL` to a malformed buffer and `ENOTTY` to a
+    /// well-formed one, and `v4l2-compliance` reads the first answer as "the ioctl exists".
     fn prepare_buf(
         &mut self,
         session: &mut Self::Session,
         buffer: V4l2Buffer,
         guest_regions: Vec<Vec<SgEntry>>,
+        payload: PayloadValidity,
     ) -> IoctlResult<V4l2Buffer> {
         unhandled_ioctl!()
     }
@@ -684,6 +873,28 @@ pub trait VirtioMediaIoctlHandler {
     ) -> IoctlResult<v4l2_query_ext_ctrl> {
         unhandled_ioctl!()
     }
+
+    /// `VIDIOC_QUERYCTRL` with the `id` word as the guest sent it: the control id with the
+    /// `V4L2_CTRL_FLAG_NEXT_*` bits still in it. The default splits it and calls
+    /// [`Self::queryctrl`], which is what a device forwarding to a host V4L2 node wants
+    /// (`CtrlId` is v4l2r's newtype for its own ioctl wrappers and keeps the number to itself).
+    /// A device that answers from a control table of its own, and so must compare and order
+    /// ids, implements this one instead.
+    fn queryctrl_raw(&mut self, session: &Self::Session, id: u32) -> IoctlResult<v4l2_queryctrl> {
+        let (id, flags) = v4l2r::ioctl::parse_ctrl_id_and_flags(id);
+        self.queryctrl(session, id, flags)
+    }
+
+    /// `VIDIOC_QUERY_EXT_CTRL` with the `id` word as the guest sent it; see
+    /// [`Self::queryctrl_raw`].
+    fn query_ext_ctrl_raw(
+        &mut self,
+        session: &Self::Session,
+        id: u32,
+    ) -> IoctlResult<v4l2_query_ext_ctrl> {
+        let (id, flags) = v4l2r::ioctl::parse_ctrl_id_and_flags(id);
+        self.query_ext_ctrl(session, id, flags)
+    }
 }
 
 /// Writes a `ENOTTY` error response into `writer` to signal that an ioctl is not implemented by
@@ -697,6 +908,75 @@ fn invalid_ioctl<W: WriteToDescriptorChain>(code: V4l2Ioctl, writer: &mut W) -> 
         );
         e
     })
+}
+
+/// The response of `VIDIOC_G/S/TRY_EXT_CTRLS`, success or failure.
+///
+/// The `v4l2_ext_controls` header and its array of controls are written back **on both paths**.
+/// V4L2 requires it: the header carries `error_idx`, "the index of the control causing the
+/// error" (`vidioc-g-ext-ctrls.rst`), and it is only ever set on a failure. The driver reads
+/// the header back out of the response only when the device wrote enough of one --
+/// `virtio_media_send_ext_controls_ioctl()` guards its error branch with
+/// `resp_len >= sizeof(resp_ioctl) + sizeof(*ctrls)` -- so a short error response would silently
+/// lose `error_idx`. Every error of these three ioctls therefore goes through here, including the
+/// ones raised before the device is called at all.
+///
+/// **Defect D37 is closed: it was a test artefact of the Python client, not this path.** A C
+/// client that passes its own `struct v4l2_ext_controls` straight to `ioctl(2)` reads the
+/// device's `error_idx` back on all seven refusals measured on hardware, the decisive one being
+/// a `TRY_EXT_CTRLS` the camera fails at index 1; the same seven calls through CPython's
+/// `fcntl.ioctl` read `0`, because it copies its argument buffer back only when the ioctl
+/// returns >= 0. Device, this reply path, the driver's guard and the guest kernel are all
+/// correct (`logs/vpu_wp/B10-acceptance.md` §7, `F12-ledger.md` §3.1). Read `error_idx` from C,
+/// or from a client that is known to write back on the error path.
+fn ext_ctrls_response(
+    ctrls: v4l2_ext_controls,
+    ctrl_array: Vec<v4l2_ext_control>,
+    result: IoctlResult<()>,
+) -> Result<
+    (v4l2_ext_controls, Vec<v4l2_ext_control>),
+    (i32, Option<(v4l2_ext_controls, Vec<v4l2_ext_control>)>),
+> {
+    match result {
+        Ok(()) => Ok((ctrls, ctrl_array)),
+        Err(e) => {
+            // The D37 instrument (B9-acceptance §8, follow-up 5), kept now that D37 is closed
+            // because it is the only place the reply's size and its `error_idx` are visible
+            // together. Every error reply of these three ioctls passes here, so this line is the
+            // byte count the driver's guard is about to be compared against, next to the
+            // `error_idx` the guest is supposed to read out of it.
+            // `wr_ioctl_with_err_payload` writes a `RespHeader` and then this pair, and
+            // `ToDescriptorChain` writes the header and one `v4l2_ext_control` per entry, so the
+            // reply is exactly the sum below -- the arithmetic
+            // `a_failed_ext_ctrls_writes_the_header_back_with_error_idx` pins end to end
+            // (M5b §4.2). A guest that reads `error_idx` back as the value it sent, against a
+            // line that says the reply carried the device's value in >= threshold bytes, has
+            // lost it after the response, not in it -- which is exactly what a Python client
+            // does, and all D37 ever was.
+            //
+            // This is `debug!`, so it only reaches a log when the helper was started at that
+            // level. It never fired on the phone during the D37 investigation because helpers
+            // were exec'd with no `--log-level` at all (defect D57, crosvm `device_helper.rs`,
+            // fixed there); run the VMM as `crosvm --log-level debug run ...` to see it.
+            log::debug!(
+                "ext-controls error reply: errno {}, count {}, error_idx {}, {} control(s), \
+                 {} + {} + {}x{} = {} bytes (the driver keeps the header only from {} bytes up)",
+                e,
+                ctrls.count,
+                ctrls.error_idx,
+                ctrl_array.len(),
+                std::mem::size_of::<RespHeader>(),
+                std::mem::size_of::<v4l2_ext_controls>(),
+                ctrl_array.len(),
+                std::mem::size_of::<v4l2_ext_control>(),
+                std::mem::size_of::<RespHeader>()
+                    + std::mem::size_of::<v4l2_ext_controls>()
+                    + ctrl_array.len() * std::mem::size_of::<v4l2_ext_control>(),
+                std::mem::size_of::<RespHeader>() + std::mem::size_of::<v4l2_ext_controls>(),
+            );
+            Err((e, Some((ctrls, ctrl_array))))
+        }
+    }
 }
 
 /// Implements a `WR` ioctl for which errors may also carry a payload.
@@ -888,11 +1168,11 @@ where
         VIDIOC_G_FBUF => invalid_ioctl(ioctl, writer),
         VIDIOC_S_FBUF => invalid_ioctl(ioctl, writer),
         VIDIOC_OVERLAY => invalid_ioctl(ioctl, writer),
-        VIDIOC_QBUF => wr_ioctl(ioctl, reader, writer, |(guest_buffer, guest_regions)| {
-            let num_planes = guest_buffer.num_planes();
+        VIDIOC_QBUF => wr_ioctl(ioctl, reader, writer, |input: GuestV4l2Buffer| {
+            let num_planes = input.buffer.num_planes();
 
             handler
-                .qbuf(session, guest_buffer, guest_regions)
+                .qbuf(session, input.buffer, input.guest_regions, input.payload)
                 .map(|guest_buffer| (guest_buffer, num_planes))
         }),
         // TODO implement EXPBUF.
@@ -946,9 +1226,7 @@ where
             handler.s_audio(session, input.index, AudioMode::n(input.mode))
         }),
         VIDIOC_QUERYCTRL => wr_ioctl(ioctl, reader, writer, |input: v4l2_queryctrl| {
-            let (id, flags) = v4l2r::ioctl::parse_ctrl_id_and_flags(input.id);
-
-            handler.queryctrl(session, id, flags)
+            handler.queryctrl_raw(session, input.id)
         }),
         VIDIOC_QUERYMENU => wr_ioctl(ioctl, reader, writer, |input: v4l2_querymenu| {
             handler.querymenu(session, input.id, input.index)
@@ -1016,15 +1294,22 @@ where
             reader,
             writer,
             |(mut ctrls, mut ctrl_array, user_regions)| {
-                let which = CtrlWhich::try_from(&ctrls).map_err(|()| (libc::EINVAL, None))?;
-
-                match handler.g_ext_ctrls(session, which, &mut ctrls, &mut ctrl_array, user_regions)
-                {
-                    Ok(()) => Ok((ctrls, ctrl_array)),
-                    // It is very important what we write back the updated input in case
-                    // of error as it contains extra information.
-                    Err(e) => Err((e, Some((ctrls, ctrl_array)))),
-                }
+                let result = match CtrlWhich::try_from(&ctrls) {
+                    Ok(which) => handler.g_ext_ctrls(
+                        session,
+                        which,
+                        &mut ctrls,
+                        &mut ctrl_array,
+                        user_regions,
+                    ),
+                    // A `which` no control set can be read under: `error_idx` is `count` for a
+                    // get, as `v4l2_g_ext_ctrls_common` leaves it after `prepare_ext_ctrls`.
+                    Err(()) => {
+                        ctrls.error_idx = ctrls.count;
+                        Err(libc::EINVAL)
+                    }
+                };
+                ext_ctrls_response(ctrls, ctrl_array, result)
             },
         ),
         VIDIOC_S_EXT_CTRLS => wr_ioctl_with_err_payload(
@@ -1032,15 +1317,22 @@ where
             reader,
             writer,
             |(mut ctrls, mut ctrl_array, user_regions)| {
-                let which = CtrlWhich::try_from(&ctrls).map_err(|()| (libc::EINVAL, None))?;
-
-                match handler.s_ext_ctrls(session, which, &mut ctrls, &mut ctrl_array, user_regions)
-                {
-                    Ok(()) => Ok((ctrls, ctrl_array)),
-                    // It is very important what we write back the updated input in case
-                    // of error as it contains extra information.
-                    Err(e) => Err((e, Some((ctrls, ctrl_array)))),
-                }
+                let result = match CtrlWhich::try_from(&ctrls) {
+                    Ok(which) => handler.s_ext_ctrls(
+                        session,
+                        which,
+                        &mut ctrls,
+                        &mut ctrl_array,
+                        user_regions,
+                    ),
+                    // `error_idx` is `count` for a refused set (`try_set_ext_ctrls_common`
+                    // puts it back to `count` whenever `set` failed).
+                    Err(()) => {
+                        ctrls.error_idx = ctrls.count;
+                        Err(libc::EINVAL)
+                    }
+                };
+                ext_ctrls_response(ctrls, ctrl_array, result)
             },
         ),
         VIDIOC_TRY_EXT_CTRLS => wr_ioctl_with_err_payload(
@@ -1048,20 +1340,21 @@ where
             reader,
             writer,
             |(mut ctrls, mut ctrl_array, user_regions)| {
-                let which = CtrlWhich::try_from(&ctrls).map_err(|()| (libc::EINVAL, None))?;
-
-                match handler.try_ext_ctrls(
-                    session,
-                    which,
-                    &mut ctrls,
-                    &mut ctrl_array,
-                    user_regions,
-                ) {
-                    Ok(()) => Ok((ctrls, ctrl_array)),
-                    // It is very important what we write back the updated input in case
-                    // of error as it contains extra information.
-                    Err(e) => Err((e, Some((ctrls, ctrl_array)))),
-                }
+                let result = match CtrlWhich::try_from(&ctrls) {
+                    Ok(which) => handler.try_ext_ctrls(
+                        session,
+                        which,
+                        &mut ctrls,
+                        &mut ctrl_array,
+                        user_regions,
+                    ),
+                    // A try names the control it stopped at, and it stopped at the first.
+                    Err(()) => {
+                        ctrls.error_idx = 0;
+                        Err(libc::EINVAL)
+                    }
+                };
+                ext_ctrls_response(ctrls, ctrl_array, result)
             },
         ),
         VIDIOC_ENUM_FRAMESIZES => {
@@ -1106,8 +1399,11 @@ where
         VIDIOC_DQEVENT => invalid_ioctl(ioctl, writer),
         VIDIOC_SUBSCRIBE_EVENT => {
             w_ioctl(ioctl, reader, writer, |input: v4l2_event_subscription| {
-                let event = V4l2EventType::try_from(&input).unwrap();
-                let flags = SubscribeEventFlags::from_bits(input.flags).unwrap();
+                // Both come straight from the guest: an event type v4l2r does not know, or a
+                // flag bit it does not define, is the guest's mistake and gets `EINVAL`, not a
+                // panic of the device thread (`VPU_DESIGN.md` §1.10).
+                let event = V4l2EventType::try_from(&input).map_err(|_| libc::EINVAL)?;
+                let flags = SubscribeEventFlags::from_bits(input.flags).ok_or(libc::EINVAL)?;
 
                 handler.subscribe_event(session, event, flags)
             })?;
@@ -1125,11 +1421,11 @@ where
 
             handler.create_bufs(session, input.count, queue, memory, input.format)
         }),
-        VIDIOC_PREPARE_BUF => wr_ioctl(ioctl, reader, writer, |(guest_buffer, guest_regions)| {
-            let num_planes = guest_buffer.num_planes();
+        VIDIOC_PREPARE_BUF => wr_ioctl(ioctl, reader, writer, |input: GuestV4l2Buffer| {
+            let num_planes = input.buffer.num_planes();
 
             handler
-                .prepare_buf(session, guest_buffer, guest_regions)
+                .prepare_buf(session, input.buffer, input.guest_regions, input.payload)
                 .map(|out_buffer| (out_buffer, num_planes))
         }),
         VIDIOC_G_SELECTION => wr_ioctl(ioctl, reader, writer, |mut selection: v4l2_selection| {
@@ -1188,8 +1484,365 @@ where
         // Doesn't make sense in a virtual context.
         VIDIOC_DBG_G_CHIP_INFO => invalid_ioctl(ioctl, writer),
         VIDIOC_QUERY_EXT_CTRL => wr_ioctl(ioctl, reader, writer, |ctrl: v4l2_query_ext_ctrl| {
-            let (id, flags) = v4l2r::ioctl::parse_ctrl_id_and_flags(ctrl.id);
-            handler.query_ext_ctrl(session, id, flags)
+            handler.query_ext_ctrl_raw(session, ctrl.id)
         }),
+    }
+}
+
+/// The wire bytes an ffmpeg-shaped client puts on a `QBUF`, shared by every device's tests.
+///
+/// It is one dump, replayed in five places, because the bug it pins (D21) was in the shared
+/// reader and hit all of them at once.
+#[cfg(test)]
+pub(crate) mod ffmpeg_wire {
+    use zerocopy::AsBytes;
+
+    use super::*;
+    use crate::io::VmediaType;
+
+    /// The dirty stack `ffmpeg -f v4l2` leaves in `planes[1..8]`, captured from the guest by an
+    /// `LD_PRELOAD` shim on 5566 (`logs/vpu_wp/B5-acceptance.md` §4.3, `scratch-b5/qbufspy.c`).
+    /// ffmpeg declares `length = VIDEO_MAX_PLANES` and fills `planes[0]` from `QUERYBUF`; the
+    /// rest is whatever was on its stack. The dump elided slots 5..7 as "likewise", so they
+    /// repeat the shape of 3 and 4.
+    ///
+    /// `(bytesused, length, data_offset)`. Slot 2's triple happens to be self-consistent, which
+    /// is exactly why the reader must judge the slots one at a time rather than as a block.
+    const FFMPEG_DIRTY_TAIL: [(u32, u32, u32); 7] = [
+        (1, 3425573041, 119),
+        (119, 3750202224, 1),
+        (3019899000, 912, 3133457408),
+        (2626962592, 44344, 4294967295),
+        (3019899000, 912, 3133457408),
+        (2626962592, 44344, 4294967295),
+        (3019899000, 912, 3133457408),
+    ];
+
+    /// One `QBUF` on the wire in ffmpeg's shape: `length = VIDEO_MAX_PLANES`, `planes[0]` as
+    /// `QUERYBUF` reported it, `planes[1..8]` uninitialised.
+    pub(crate) fn ffmpeg_qbuf_bytes(
+        queue: QueueType,
+        memory: MemoryType,
+        index: u32,
+        plane0: (u32, u32),
+    ) -> Vec<u8> {
+        let buffer = v4l2_buffer {
+            index,
+            type_: queue as u32,
+            memory: memory as u32,
+            length: v4l2r::bindings::VIDEO_MAX_PLANES,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(buffer.to_le().as_bytes());
+        let (bytesused, length) = plane0;
+        let mut planes = vec![v4l2_plane {
+            bytesused,
+            length,
+            ..Default::default()
+        }];
+        for &(bytesused, length, data_offset) in FFMPEG_DIRTY_TAIL.iter() {
+            planes.push(v4l2_plane {
+                bytesused,
+                length,
+                data_offset,
+                ..Default::default()
+            });
+        }
+        for plane in planes {
+            out.extend_from_slice(plane.to_le().as_bytes());
+        }
+        out
+    }
+
+    /// Runs one `QBUF` of those bytes through the shared reader into `handler`, and returns the
+    /// errno the guest would see (0 on success).
+    pub(crate) fn dispatch_qbuf<H: VirtioMediaIoctlHandler>(
+        handler: &mut H,
+        session: &mut H::Session,
+        bytes: &[u8],
+    ) -> i32 {
+        let mut out = Vec::new();
+        virtio_media_dispatch_ioctl(
+            handler,
+            session,
+            V4l2Ioctl::VIDIOC_QBUF,
+            &mut &bytes[..],
+            &mut out,
+        )
+        .unwrap();
+        i32::from_le_bytes(out[0..4].try_into().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::VmediaType;
+
+    /// Serialize SG entries the way the guest puts them on the descriptor chain.
+    fn sg_bytes(entries: &[(u64, u32)]) -> Vec<u8> {
+        use zerocopy::AsBytes;
+        let mut out = Vec::new();
+        for &(start, len) in entries {
+            out.extend_from_slice(SgEntry::new(start, len).to_le().as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn userptr_regions_are_read_up_to_size() {
+        let bytes = sg_bytes(&[(0x1000, 0x1000), (0x3000, 0x800)]);
+        let regions = get_userptr_regions(&mut &bytes[..], 0x1800).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!((regions[0].start, regions[0].len), (0x1000, 0x1000));
+        assert_eq!((regions[1].start, regions[1].len), (0x3000, 0x800));
+    }
+
+    #[test]
+    fn zero_length_sg_entry_is_refused_instead_of_spinning() {
+        let bytes = sg_bytes(&[(0x1000, 0)]);
+        assert!(get_userptr_regions(&mut &bytes[..], 0x1000).is_err());
+    }
+
+    /// A device that implements no ioctl at all: everything falls through to the trait's
+    /// defaults, as `simple_device`, `video_decoder` and a future camera device do for
+    /// `PREPARE_BUF`.
+    struct NoopHandler;
+
+    impl VirtioMediaIoctlHandler for NoopHandler {
+        type Session = ();
+    }
+
+    /// One `v4l2_buffer` on the wire: MPLANE OUTPUT, MMAP, one plane with `bytesused`/`length`.
+    fn mplane_buffer_bytes(bytesused: u32, length: u32) -> Vec<u8> {
+        use zerocopy::AsBytes;
+        let buffer = v4l2_buffer {
+            index: 0,
+            type_: QueueType::VideoOutputMplane as u32,
+            memory: MemoryType::Mmap as u32,
+            length: 1,
+            ..Default::default()
+        };
+        let plane = v4l2_plane {
+            bytesused,
+            length,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(buffer.to_le().as_bytes());
+        out.extend_from_slice(plane.to_le().as_bytes());
+        out
+    }
+
+    fn dispatch_prepare_buf(bytes: &[u8]) -> i32 {
+        let mut out = Vec::new();
+        virtio_media_dispatch_ioctl(
+            &mut NoopHandler,
+            &mut (),
+            V4l2Ioctl::VIDIOC_PREPARE_BUF,
+            &mut &bytes[..],
+            &mut out,
+        )
+        .unwrap();
+        i32::from_le_bytes(out[0..4].try_into().unwrap())
+    }
+
+    /// An ioctl a device does not implement answers `ENOTTY` whatever the guest sent.
+    ///
+    /// The payload used to be validated before the handler was asked, so a buffer whose
+    /// `bytesused` overflows its `length` came back `EINVAL` from a device that has no
+    /// `PREPARE_BUF` at all -- and `v4l2-compliance` reads that first `EINVAL` as "the ioctl
+    /// exists", then fails when the well-formed call answers `ENOTTY` (defect D6).
+    #[test]
+    fn an_unimplemented_ioctl_is_enotty_for_a_malformed_payload_too() {
+        assert_eq!(
+            dispatch_prepare_buf(&mplane_buffer_bytes(0, 4096)),
+            libc::ENOTTY
+        );
+        // `bytesused > length`: refused by `V4l2Buffer`'s invariants, sanitised by the reader.
+        assert_eq!(
+            dispatch_prepare_buf(&mplane_buffer_bytes(4097, 4096)),
+            libc::ENOTTY
+        );
+        // A buffer that is not addressable at all is still `EINVAL`: there is no ioctl to run.
+        let mut broken = mplane_buffer_bytes(0, 4096);
+        broken[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes()); // `type_`
+        assert_eq!(dispatch_prepare_buf(&broken), libc::EINVAL);
+    }
+
+    /// One `v4l2_buffer` on the wire declaring a plane array of `length` entries: the first a
+    /// real 4096-byte plane, the rest the zeroed tail a multiplanar client leaves behind it.
+    fn mplane_buffer_with_plane_array(length: u32) -> Vec<u8> {
+        use zerocopy::AsBytes;
+        let buffer = v4l2_buffer {
+            index: 0,
+            type_: QueueType::VideoOutputMplane as u32,
+            memory: MemoryType::Mmap as u32,
+            length,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(buffer.to_le().as_bytes());
+        for i in 0..length {
+            let plane = v4l2_plane {
+                length: if i == 0 { 4096 } else { 0 },
+                ..Default::default()
+            };
+            out.extend_from_slice(plane.to_le().as_bytes());
+        }
+        out
+    }
+
+    /// `length` is the size of the guest's plane array, not the number of planes the format
+    /// uses, and V4L2 allows exactly `VIDEO_MAX_PLANES` entries -- which is what ffmpeg puts on
+    /// every multiplanar buffer ioctl (`libavdevice/v4l2.c`). The vendored v4l2r refused that
+    /// value (`>=` where the kernel's `__verify_planes_array` has `<=`), so a legal `QBUF` came
+    /// back `EINVAL` from the shared reader and `ffmpeg -f v4l2` could not capture at all
+    /// (defect D17). The reader here has always allowed it; this pins the pair, since the check
+    /// that broke lives in the dependency and every device inherits it.
+    #[test]
+    fn a_plane_array_of_video_max_planes_reaches_the_device() {
+        for length in 1..=v4l2r::bindings::VIDEO_MAX_PLANES {
+            assert_eq!(
+                dispatch_prepare_buf(&mplane_buffer_with_plane_array(length)),
+                libc::ENOTTY,
+                "a plane array of {} entries never reached the handler",
+                length
+            );
+        }
+        // One entry more than a `V4l2Buffer` can hold is still refused by the reader, before any
+        // handler is asked: there is no buffer to run an ioctl on.
+        assert_eq!(
+            dispatch_prepare_buf(&mplane_buffer_with_plane_array(
+                v4l2r::bindings::VIDEO_MAX_PLANES + 1
+            )),
+            libc::EINVAL
+        );
+    }
+
+    /// The reader judges each plane slot on its own, so a device can apply its queue's plane
+    /// count to the answer.
+    ///
+    /// This is defect D21: ffmpeg sends `length = VIDEO_MAX_PLANES` with `planes[1..8]`
+    /// uninitialised, the reader called the whole payload invalid, and every device refused the
+    /// buffer -- so `ffmpeg -f v4l2 -i /dev/video0` could not queue one frame on a queue whose
+    /// format has a single plane (`logs/vpu_wp/B5-acceptance.md` §4.3 and §6). vb2 looks at
+    /// `vb->num_planes` entries and no further (`__verify_length`,
+    /// `GKI_6.18-2026-06_r11/drivers/media/common/videobuf2/videobuf2-v4l2.c:105`).
+    #[test]
+    fn each_plane_slot_is_judged_on_its_own() {
+        let bytes = ffmpeg_wire::ffmpeg_qbuf_bytes(
+            QueueType::VideoCaptureMplane,
+            MemoryType::Mmap,
+            0,
+            (0, 1382400),
+        );
+        let read = GuestV4l2Buffer::read_from_chain(&mut &bytes[..]).unwrap();
+
+        // The plane the format actually has was taken as sent, so a one-plane queue accepts it.
+        assert!(read.payload.plane_is_valid(0));
+        assert!(read.payload.planes_are_valid(1));
+        assert_eq!(*read.buffer.get_first_plane().length, 1382400);
+        // The dirty tail: slots 1, 3 and 4 (and 5..7, which repeat them) are not descriptions
+        // this buffer could hold, slot 2's triple happens to be self-consistent.
+        for plane in [1, 3, 4, 5, 6, 7] {
+            assert!(!read.payload.plane_is_valid(plane), "slot {plane}");
+        }
+        assert!(read.payload.plane_is_valid(2));
+        assert!(
+            !read.payload.planes_are_valid(2),
+            "slot 1 is in the first two"
+        );
+        assert_ne!(read.payload, PayloadValidity::ALL);
+
+        // Only the slots it could not represent were zeroed; plane 0's numbers survive, which is
+        // what an output queue validates as the bitstream length.
+        let planes = read.buffer.as_v4l2_planes();
+        assert_eq!((planes[0].bytesused, planes[0].length), (0, 1382400));
+        assert_eq!((planes[1].bytesused, planes[1].data_offset), (0, 0));
+        assert_eq!((planes[2].bytesused, planes[2].data_offset), (119, 1));
+        assert_eq!((planes[3].bytesused, planes[3].data_offset), (0, 0));
+
+        // Garbage in plane 0 is the one an output queue must still refuse.
+        let bad = ffmpeg_wire::ffmpeg_qbuf_bytes(
+            QueueType::VideoOutputMplane,
+            MemoryType::Mmap,
+            0,
+            (4097, 4096),
+        );
+        let read = GuestV4l2Buffer::read_from_chain(&mut &bad[..]).unwrap();
+        assert!(!read.payload.plane_is_valid(0));
+        assert!(!read.payload.planes_are_valid(1));
+        assert_eq!(*read.buffer.get_first_plane().bytesused, 0);
+    }
+
+    /// The rule the devices apply to what the reader reports, both halves of it.
+    #[test]
+    fn payload_validity_follows_verify_length() {
+        let dirty_tail = PayloadValidity::ALL.without(1).without(3);
+        // A one-plane format never looks past slot 0.
+        assert!(dirty_tail.is_accepted_by(QueueDirection::Output, MemoryType::UserPtr, 1));
+        assert!(!dirty_tail.is_accepted_by(QueueDirection::Output, MemoryType::UserPtr, 2));
+        // Plane 0 is the bitstream length on an output queue, whatever the memory type.
+        let bad_plane_0 = PayloadValidity::ALL.without(0);
+        for memory in [MemoryType::Mmap, MemoryType::UserPtr] {
+            assert!(!bad_plane_0.is_accepted_by(QueueDirection::Output, memory, 1));
+        }
+        // A capture `MMAP` buffer's payload is the device's to report, so the guest's is ignored
+        // (`__verify_length` returns before it looks, `videobuf2-v4l2.c:101`).
+        assert!(bad_plane_0.is_accepted_by(QueueDirection::Capture, MemoryType::Mmap, 1));
+        // A `USERPTR` capture buffer is held to the stricter rule these devices keep.
+        assert!(!bad_plane_0.is_accepted_by(QueueDirection::Capture, MemoryType::UserPtr, 1));
+        // A count no plane array could satisfy is never valid.
+        assert!(!PayloadValidity::ALL.is_accepted_by(QueueDirection::Output, MemoryType::Mmap, 9));
+    }
+
+    /// A multiplanar buffer with an empty plane array is not a buffer: vb2 wants
+    /// `num_planes <= length` and a format has at least one plane, and `V4l2Buffer`'s
+    /// `get_first_plane` would `unwrap` an empty iterator on it -- an abort, in a VMM built with
+    /// `panic = 'abort'` (`logs/vpu_wp/F6.md` §10). The reader refuses it before any device can
+    /// reach for a plane.
+    #[test]
+    fn a_multiplanar_buffer_with_no_plane_is_refused_by_the_reader() {
+        use zerocopy::AsBytes;
+        let buffer = v4l2_buffer {
+            index: 0,
+            type_: QueueType::VideoCaptureMplane as u32,
+            memory: MemoryType::Mmap as u32,
+            length: 0,
+            ..Default::default()
+        };
+        let bytes = buffer.to_le().as_bytes().to_vec();
+        assert!(GuestV4l2Buffer::read_from_chain(&mut &bytes[..]).is_err());
+        assert_eq!(dispatch_prepare_buf(&bytes), libc::EINVAL);
+
+        // A single-planar buffer has no plane array to be empty, and is unaffected.
+        let single = v4l2_buffer {
+            index: 0,
+            type_: QueueType::VideoCapture as u32,
+            memory: MemoryType::Mmap as u32,
+            length: 0,
+            ..Default::default()
+        };
+        let bytes = single.to_le().as_bytes().to_vec();
+        assert!(GuestV4l2Buffer::read_from_chain(&mut &bytes[..]).is_ok());
+    }
+
+    #[test]
+    fn sg_list_is_capped() {
+        let entries: Vec<(u64, u32)> = (0..(MAX_SG_ENTRIES as u64 + 1))
+            .map(|i| (i * 0x1000, 0x1000))
+            .collect();
+        let bytes = sg_bytes(&entries);
+        let too_much = (MAX_SG_ENTRIES + 1) * 0x1000;
+        assert!(get_userptr_regions(&mut &bytes[..], too_much).is_err());
+        let just_enough = MAX_SG_ENTRIES * 0x1000;
+        assert_eq!(
+            get_userptr_regions(&mut &bytes[..], just_enough)
+                .unwrap()
+                .len(),
+            MAX_SG_ENTRIES
+        );
     }
 }

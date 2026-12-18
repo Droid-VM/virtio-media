@@ -133,6 +133,17 @@ pub struct SgEntry {
     __padding: u32,
 }
 
+impl SgEntry {
+    /// An entry covering `len` bytes starting at guest-physical address `start`.
+    pub fn new(start: u64, len: u32) -> Self {
+        Self {
+            start,
+            len,
+            __padding: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, FromZeroes, FromBytes)]
 pub struct CmdHeader {
@@ -257,6 +268,11 @@ impl EventHeader {
     pub fn new(event: u32, session_id: u32) -> Self {
         Self { event, session_id }
     }
+
+    /// The session this event is for.
+    pub fn session_id(&self) -> u32 {
+        self.session_id
+    }
 }
 
 #[repr(C)]
@@ -291,6 +307,11 @@ impl DequeueBufferEvent {
             v4l2_buffer,
         }
     }
+
+    /// The buffer being returned to the guest.
+    pub fn v4l2_buffer(&self) -> &V4l2Buffer {
+        &self.v4l2_buffer
+    }
 }
 
 #[repr(C)]
@@ -305,6 +326,11 @@ impl SessionEvent {
             hdr: EventHeader::new(VIRTIO_MEDIA_EVENT_EVENT, session_id),
             v4l2_event,
         }
+    }
+
+    /// The V4L2 event carried, so a consumer can tell a `SOURCE_CHANGE` from an `EOS`.
+    pub fn event(&self) -> &v4l2_event {
+        &self.v4l2_event
     }
 }
 

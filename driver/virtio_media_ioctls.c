@@ -802,13 +802,13 @@ static int virtio_media_querycap(struct file *file, void *priv_unused,
 	struct virtio_media *vv = to_virtio_media(video_dev);
 
 	/* TODO add proper number? */
-	strncpy(cap->bus_info, "platform:virtio-media0", sizeof(cap->bus_info));
+	strscpy(cap->bus_info, "platform:virtio-media0", sizeof(cap->bus_info));
 
 	if (!driver_name) {
-		strncpy(cap->driver, VIRTIO_MEDIA_DEFAULT_DRIVER_NAME,
+		strscpy(cap->driver, VIRTIO_MEDIA_DEFAULT_DRIVER_NAME,
 			sizeof(cap->driver));
 	} else {
-		strncpy(cap->driver, driver_name, sizeof(cap->driver));
+		strscpy(cap->driver, driver_name, sizeof(cap->driver));
 	}
 	virtio_cread_bytes(vv->virtio_dev, 8, cap->card, sizeof(cap->card));
 
